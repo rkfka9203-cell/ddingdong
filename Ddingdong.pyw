@@ -2,6 +2,10 @@
 """
 띵동 리마인더(Ddingdong) - 단일 파일 데스크톱 리마인더 + 메모장  (v2.9.0)
 
+v2.9.2 변경점
+  - 트레이 아이콘을 클릭하거나 '열기'를 누르면 프로그램이 종료되던 오류 수정
+    (트레이 메시지 루프를 별도 스레드로 분리 — Tk 루프 안의 ctypes 콜백이 GIL 오류로 프로세스를 죽였음)
+
 v2.9.1 변경점
   - 의견 보내기가 개발자 메일로 바로 전달됨(FormSubmit), 실패하면 GitHub 이슈 화면으로 대체
 
@@ -82,7 +86,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, filedialog
 
-APP_VERSION = "2.9.1"
+APP_VERSION = "2.9.2"
 # 자동 업데이트에 사용할 GitHub 저장소("소유자/저장소"). 비워 두면 업데이트 기능이 꺼진다.
 GITHUB_REPO = "rkfka9203-cell/ddingdong"
 # 후원(카카오페이 송금) — 링크와 QR 이미지
@@ -2907,7 +2911,9 @@ def send_feedback_mail(category, message, reply_to="", include_log=False):
 # ------------------------------------------------------------------ tray icon
 class TrayIcon:
     """Shell_NotifyIconW(ctypes) 기반 알림 영역 아이콘. 표준 라이브러리만 사용한다.
-    보이지 않는 메시지 전용 창이 아이콘 클릭 메시지를 받는다(Tk 메인루프가 디스패치)."""
+    보이지 않는 메시지 전용 창과 메시지 루프를 **별도 스레드**에서 돌린다. Tk 메인루프 안에서
+    ctypes 콜백이 호출되면 일부 파이썬 버전(3.14 등)에서 GIL 오류로 프로세스가 즉사하기 때문이다.
+    클릭 결과는 큐에 쌓아 두고 Tk 스레드가 drain()으로 실행한다."""
 
     WM_TRAY = 0x0400 + 20            # WM_USER + 20
     CMD_OPEN, CMD_QUIT = 1, 2
@@ -2977,19 +2983,23 @@ class TrayIcon:
         k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
         k.GetModuleHandleW.restype = wintypes.HANDLE
 
-        self._proc_ref = WNDPROC(self._wndproc)       # GC 방지용 참조 유지
-        hinst = k.GetModuleHandleW(None)
-        cls = "SimpleReminderTray"
-        wc = WNDCLASSW()
-        wc.lpfnWndProc = self._proc_ref
-        wc.hInstance = hinst
-        wc.lpszClassName = cls
-        u.RegisterClassW(ctypes.byref(wc))            # 이미 등록돼 있어도 무방
-        self.hwnd = u.CreateWindowExW(0, cls, "Reminder Tray", 0, 0, 0, 0, 0,
-                                      wintypes.HWND(-3), None, hinst, None)  # HWND_MESSAGE
-        if not self.hwnd:
-            raise OSError("tray window")
+        u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                  wintypes.UINT, wintypes.UINT]
+        u.GetMessageW.restype = ctypes.c_int
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.restype = LRESULT
+        u.PostQuitMessage.argtypes = [ctypes.c_int]
+
+        self._cmds = queue.Queue()                    # 트레이 스레드 → Tk 스레드 명령 전달
         self._taskbar_msg = u.RegisterWindowMessageW("TaskbarCreated")
+        self._proc_ref = WNDPROC(self._wndproc)       # GC 방지용 참조 유지
+        self._WNDCLASSW, self._hinst = WNDCLASSW, k.GetModuleHandleW(None)
+        self.hwnd = None
+        ready = threading.Event()
+        threading.Thread(target=self._run, args=(ready,), daemon=True).start()
+        if not ready.wait(5) or not self.hwnd:
+            raise OSError("tray window")
 
         self.hicon = None
         path = ensure_icon_file()
@@ -2999,6 +3009,40 @@ class TrayIcon:
         if not self.hicon:
             self.hicon = u.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
         self.tip = tip
+
+    def _run(self, ready):
+        """트레이 전용 스레드: 메시지 전용 창을 만들고 메시지 루프를 돌린다."""
+        from ctypes import wintypes
+        u = self.u
+        try:
+            cls = "SimpleReminderTray"
+            wc = self._WNDCLASSW()
+            wc.lpfnWndProc = self._proc_ref
+            wc.hInstance = self._hinst
+            wc.lpszClassName = cls
+            u.RegisterClassW(ctypes.byref(wc))        # 이미 등록돼 있어도 무방
+            self.hwnd = u.CreateWindowExW(0, cls, "Reminder Tray", 0, 0, 0, 0, 0,
+                                          wintypes.HWND(-3), None, self._hinst, None)  # HWND_MESSAGE
+        finally:
+            ready.set()
+        if not self.hwnd:
+            return
+        msg = wintypes.MSG()
+        while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+
+    def drain(self):
+        """트레이 스레드가 쌓아 둔 명령(열기·종료 등)을 Tk 스레드에서 실행한다."""
+        while True:
+            try:
+                cb = self._cmds.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                cb()
+            except Exception:
+                pass
 
     # NOTIFYICONDATAW 공통 필드
     def _nid(self, flags):
@@ -3033,7 +3077,7 @@ class TrayIcon:
     def destroy(self):
         self.hide()
         try:
-            self.u.DestroyWindow(self.hwnd)
+            self.u.PostMessageW(self.hwnd, 0x0010, 0, 0)   # WM_CLOSE → 트레이 스레드가 창을 닫고 종료
         except Exception:
             pass
 
@@ -3053,26 +3097,32 @@ class TrayIcon:
         u.PostMessageW(self.hwnd, 0, 0, 0)            # WM_NULL
         u.DestroyMenu(m)
         if cmd == self.CMD_OPEN:
-            self.app.after(0, self.on_open)
+            self._cmds.put(self.on_open)
         elif cmd == self.CMD_QUIT:
-            self.app.after(0, self.on_quit)
+            self._cmds.put(self.on_quit)
         else:
             for cid, _label, cb in self.extra:
                 if cmd == cid:
-                    self.app.after(0, cb)
+                    self._cmds.put(cb)
 
     def _wndproc(self, hwnd, msg, wp, lp):
         try:
             if msg == self.WM_TRAY:
                 ev = lp & 0xFFFF
                 if ev in (0x0202, 0x0203):            # WM_LBUTTONUP / DBLCLK
-                    self.app.after(0, self.on_open)
+                    self._cmds.put(self.on_open)
                 elif ev in (0x0205, 0x007B):          # WM_RBUTTONUP / CONTEXTMENU
                     self._menu()
                 return 0
             if msg == self._taskbar_msg and self.added:   # 탐색기 재시작 시 아이콘 복구
                 self.added = False
                 self.show()
+                return 0
+            if msg == 0x0010:                             # WM_CLOSE
+                self.u.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:                             # WM_DESTROY → 메시지 루프 종료
+                self.u.PostQuitMessage(0)
                 return 0
         except Exception:
             pass
@@ -3129,6 +3179,7 @@ class App(tk.Tk):
                                      extra=[(3, T("후원하기"), open_donate),
                                             (4, T("의견 보내기"), self.open_feedback)])
                 self.bind("<Unmap>", self._on_unmap)
+                self._poll_tray()
             except Exception:
                 self.tray = None
         self._tick()
@@ -3154,6 +3205,12 @@ class App(tk.Tk):
                 self.to_tray()
         except Exception:
             pass
+
+    def _poll_tray(self):
+        """트레이 스레드가 남긴 명령(열기·종료·후원 등)을 Tk 스레드에서 처리한다."""
+        if self.tray:
+            self.tray.drain()
+            self.after(120, self._poll_tray)
 
     def _start_hidden(self):
         if self.tray:

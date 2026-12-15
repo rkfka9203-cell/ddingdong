@@ -44,3 +44,7 @@ VS Code의 Claude Code가 이 프로젝트를 이어서 작업할 때 참고하�
 - `FEEDBACK_EMAIL`에는 사용자가 직접 요청해서(v2.9.1) 개발자 메일이 설정돼 있다. 다른 주소로 바꾸거나 새로 넣을 때는 공개 저장소·커밋 기록에 남는다는 점을 알리고 사용자 확인을 받는다(가능하면 FormSubmit 별칭 사용).
 - 릴리스는 `v<APP_VERSION>` 태그 푸시 → GitHub Actions(`.github/workflows/release.yml`)가 exe를 빌드·첨부한다.
 - 사용자용 문서는 `README.md`, 개발 문서는 `DEVELOPMENT.md`.
+
+## 트레이 · 스레드 규칙 (v2.9.2)
+- `TrayIcon`의 창·메시지 루프는 **별도 스레드**에서 돌고, 클릭 결과는 큐(`_cmds`)에 넣어 Tk 스레드의 `_poll_tray`가 처리한다. ctypes 콜백(WndProc) 안에서 tkinter를 직접 호출하거나 Tk 루프 안에서 콜백이 돌게 하지 말 것 — 파이썬 3.14에서 GIL 오류(`PyEval_RestoreThread`)로 프로세스가 즉사한다.
+- 트레이·ctypes 콜백을 고치면 반드시 실제 클릭 메시지(`WM_TRAY`)를 보내 보는 시험까지 한다(문법·화면 확인만으로는 잡히지 않음).
