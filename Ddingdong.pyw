@@ -2,6 +2,11 @@
 """
 띵동 리마인더(Ddingdong) - 단일 파일 데스크톱 리마인더 + 메모장  (v2.9.0)
 
+v2.9.3 변경점
+  - 버튼·입력창·탭·카드·달력 등 둥근 모서리를 안티앨리어싱으로 그려 계단처럼 끊겨 보이던 문제 개선
+    (직선은 사각형, 모서리는 배경과 미리 섞은 작은 이미지 — 표준 라이브러리만 사용)
+  - 드롭다운·달력 팝업 창 모서리 둥글게(Windows 11), 달력 날짜 셀을 둥글게, 영어 안내 문구 잘림 수정
+
 v2.9.2 변경점
   - 트레이 아이콘을 클릭하거나 '열기'를 누르면 프로그램이 종료되던 오류 수정
     (트레이 메시지 루프를 별도 스레드로 분리 — Tk 루프 안의 ctypes 콜백이 GIL 오류로 프로세스를 죽였음)
@@ -67,7 +72,9 @@ import base64
 import calendar
 import csv
 import hashlib
+import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -86,7 +93,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, filedialog
 
-APP_VERSION = "2.9.2"
+APP_VERSION = "2.9.3"
 # 자동 업데이트에 사용할 GitHub 저장소("소유자/저장소"). 비워 두면 업데이트 기능이 꺼진다.
 GITHUB_REPO = "rkfka9203-cell/ddingdong"
 # 후원(카카오페이 송금) — 링크와 QR 이미지
@@ -234,7 +241,7 @@ EN = {'띵동 리마인더': 'Ddingdong Reminder',
  '정보 · 업데이트': 'About & Updates',
  '시각': 'Time',
  '일정명': 'Title',
- '예) 약 먹기, 스트레칭': 'e.g. Take medicine, stretch',
+ '예) 약 먹기, 스트레칭': 'e.g. Take medicine',
  '메모 (선택)': 'Note (optional)',
  '예) 물 한 컵과 함께': 'e.g. With a glass of water',
  '반복': 'Repeat',
@@ -1759,6 +1766,20 @@ def set_autostart(on):
         return False
 
 
+def set_round_corners(win):
+    """Windows 11에서 팝업 창(드롭다운·달력) 모서리를 둥글게. Windows 10 이하에서는 무시된다."""
+    if not IS_WIN:
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id()
+        val = ctypes.c_int(2)                      # DWMWCP_ROUND
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 33, ctypes.byref(val), ctypes.sizeof(val))   # DWMWA_WINDOW_CORNER_PREFERENCE
+    except Exception:
+        pass
+
+
 def set_dark_titlebar(win):
     """어두운 테마일 때 창 제목 표시줄도 어둡게(Windows 10 20H1+ / 11)."""
     if not (IS_WIN and DARK_MODE):
@@ -1853,11 +1874,84 @@ def tune_ime(widget, font, lx=2, ly=0):
 
 
 # ------------------------------------------------------------------ widgets
-def round_points(x1, y1, x2, y2, r):
-    return [
-        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
-        x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
-    ]
+_KEEP = object()
+_AA_SEQ = itertools.count(1)
+
+
+def _aa_rgb(w, color):
+    r, g, b = w.winfo_rgb(color)
+    return r >> 8, g >> 8, b >> 8
+
+
+def _aa_corner(cv, r, fill, outline, bg, bw, corner):
+    """r x r 크기의 모서리 조각 이미지(안티앨리어싱). 테두리·채움·배경색을 미리 섞어 만든다."""
+    cache = cv._root().__dict__.setdefault("_aa_cache", {})
+    key = (r, fill, outline, bg, bw, corner)
+    img = cache.get(key)
+    if img is not None:
+        return img
+    F_, O_, B_ = _aa_rgb(cv, fill), _aa_rgb(cv, outline or fill), _aa_rgb(cv, bg)
+    left, top = corner in (0, 2), corner in (0, 1)
+    rows = []
+    for y in range(r):
+        dy = (r - (y + .5)) if top else (y + .5)
+        row = []
+        for x in range(r):
+            dx = (r - (x + .5)) if left else (x + .5)
+            d = math.hypot(dx, dy)
+            ao = min(1.0, max(0.0, r - d + .5))                       # 바깥 경계 덮임 비율
+            ai = min(1.0, max(0.0, r - bw - d + .5)) if outline else ao   # 안쪽(채움) 덮임 비율
+            row.append("#%02x%02x%02x" % tuple(
+                int(B_[k] * (1 - ao) + O_[k] * (ao - ai) + F_[k] * ai + .5) for k in range(3)))
+        rows.append("{" + " ".join(row) + "}")
+    img = tk.PhotoImage(master=cv, width=r, height=r)
+    img.put(" ".join(rows), to=(0, 0))
+    cache[key] = img
+    return img
+
+
+class AAShape:
+    """Tk 캔버스에는 안티앨리어싱이 없어 둥근 모서리가 계단처럼 보인다.
+    직선 부분은 사각형으로, 모서리는 배경과 미리 섞어 만든 작은 이미지로 그려 부드럽게 만든다.
+    - bg: 도형 뒤쪽 색(모서리를 여기에 섞는다), outline 이 None 이면 테두리 없음
+    - 색을 바꾸면 config(), 크기·위치를 바꾸면 set() 을 쓴다(그리기 순서는 유지)."""
+
+    def __init__(self, cv, x1, y1, x2, y2, r, fill, outline=None, bg=None, bw=1):
+        self.cv, self.bg, self.bw = cv, bg or cv.cget("bg"), bw
+        self.tag = "aa%d" % next(_AA_SEQ)
+        self.anchor = cv.create_rectangle(0, 0, 0, 0, state="hidden")   # z-순서 기준점
+        self.fill = self.outline = None
+        self.set(x1, y1, x2, y2, r, fill, outline)
+
+    def set(self, x1, y1, x2, y2, r, fill=None, outline=_KEEP):
+        cv = self.cv
+        fill = self.fill if fill is None else fill
+        outline = self.outline if outline is _KEEP else (outline or None)
+        cv.delete(self.tag)
+        self.box, self.rr, self.fill, self.outline = (x1, y1, x2, y2), r, fill, outline
+        r = max(0, min(int(r), (x2 - x1) // 2, (y2 - y1) // 2))
+        bw = self.bw if outline else 0
+        tags = (self.tag,)
+
+        def rect(a, b, c, d, col):
+            cv.create_rectangle(a, b, c, d, fill=col, width=0, tags=tags)
+        if outline:
+            rect(x1 + r, y1, x2 - r, y2, outline)
+            rect(x1, y1 + r, x2, y2 - r, outline)
+        rect(x1 + r, y1 + bw, x2 - r, y2 - bw, fill)
+        rect(x1 + bw, y1 + r, x2 - bw, y2 - r, fill)
+        if r > 0:
+            for c, (cx, cy) in enumerate(((x1, y1), (x2 - r, y1), (x1, y2 - r), (x2 - r, y2 - r))):
+                cv.create_image(cx, cy, anchor="nw", tags=tags,
+                                image=_aa_corner(cv, r, fill, outline, self.bg, bw, c))
+        cv.tag_raise(self.tag, self.anchor)
+
+    def config(self, fill=None, outline=_KEEP):
+        f = self.fill if fill is None else fill
+        o = self.outline if outline is _KEEP else (outline or None)
+        if f == self.fill and o == self.outline:
+            return
+        self.set(*self.box, self.rr, f, o)
 
 
 class RoundBox(tk.Canvas):
@@ -1867,7 +1961,7 @@ class RoundBox(tk.Canvas):
                  page_bg=CANVAS, pad=1, **kw):
         super().__init__(parent, bg=page_bg, highlightthickness=0, bd=0, **kw)
         self.bg, self.border, self.radius, self.pad = bg, border, radius, pad
-        self._shape = None
+        self.page_bg, self.shape = page_bg, None
         self.body = tk.Frame(self, bg=bg)
         self.bind("<Configure>", self._draw)
 
@@ -1875,15 +1969,13 @@ class RoundBox(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if w < 4 or h < 4:
             return
-        if self._shape:
-            self.delete(self._shape)
-        self._shape = self.create_polygon(
-            round_points(1, 1, w - 2, h - 2, self.radius),
-            smooth=True, splinesteps=24, fill=self.bg,
-            outline=self.border if self.border else self.bg)
-        self.tag_lower(self._shape)
-        self.body.place(x=self.pad + 1, y=self.pad + 1,
-                        width=w - 2 * self.pad - 3, height=h - 2 * self.pad - 3)
+        if self.shape is None:
+            self.shape = AAShape(self, 0, 0, w, h, self.radius, self.bg,
+                                 self.border or None, bg=self.page_bg)
+        else:
+            self.shape.set(0, 0, w, h, self.radius)
+        ins = max(self.pad + 1, int(self.radius * 0.3) + 1)    # 둥근 모서리 밖으로 내용이 삐져나오지 않게
+        self.body.place(x=ins, y=ins, width=w - 2 * ins, height=h - 2 * ins)
 
 
 class Pill(tk.Canvas):
@@ -1899,22 +1991,20 @@ class Pill(tk.Canvas):
         super().__init__(parent, width=w, height=height, bg=page_bg,
                          highlightthickness=0, bd=0)
         self.command, self.bg, self.hover, self.border = command, bg, hover, border
-        self._shape = self.create_polygon(
-            round_points(1, 1, w - 1, height - 1, radius), smooth=True,
-            splinesteps=24, fill=bg, outline=border if border else bg)
+        self.shape = AAShape(self, 0, 0, w, height, radius, bg, border or None, bg=page_bg)
         self._text = self.create_text(w / 2, height / 2 + 1, text=text, fill=fg, font=f)
         if command:
             self.configure(cursor="hand2")
             self.bind("<Button-1>", lambda e: command())
-            self.bind("<Enter>", lambda e: self.itemconfig(self._shape, fill=self.hover))
-            self.bind("<Leave>", lambda e: self.itemconfig(self._shape, fill=self.bg))
+            self.bind("<Enter>", lambda e: self.shape.config(fill=self.hover))
+            self.bind("<Leave>", lambda e: self.shape.config(fill=self.bg))
 
     def restyle(self, fg, bg, hover=None):
         """탭처럼 선택 상태에 따라 색을 바꾸는 용도."""
         self.bg = bg
         if hover:
             self.hover = hover
-        self.itemconfig(self._shape, fill=bg, outline=bg)
+        self.shape.config(fill=bg, outline=None)
         self.itemconfig(self._text, fill=fg)
 
 
@@ -1932,12 +2022,12 @@ class Card(tk.Canvas):
 
     def __init__(self, parent, bg=SOFT, page_bg=CANVAS, radius=18, border=None):
         super().__init__(parent, bg=page_bg, highlightthickness=0, bd=0, height=10)
-        self.fill, self.edge, self.r = bg, border, radius
+        self.fill, self.edge, self.r, self.page_bg = bg, border, radius, page_bg
         self.inset = int(radius * 0.3) + 2        # 모서리 바깥으로 내용이 삐져나오지 않게
         self.body = tk.Frame(self, bg=bg)
         self._win = self.create_window(self.inset, self.inset, window=self.body,
                                        anchor="nw")
-        self._shape = None
+        self.shape = None
         self.bind("<Configure>", self._draw)
         self.body.bind("<Configure>", self._fit)
 
@@ -1948,12 +2038,11 @@ class Card(tk.Canvas):
         w, h = e.width, e.height
         if w < 4 or h < 4:
             return
-        if self._shape:
-            self.delete(self._shape)
-        self._shape = self.create_polygon(
-            round_points(1, 1, w - 2, h - 2, self.r), smooth=True, splinesteps=24,
-            fill=self.fill, outline=self.edge or self.fill)
-        self.tag_lower(self._shape)
+        if self.shape is None:
+            self.shape = AAShape(self, 0, 0, w, h, self.r, self.fill, self.edge,
+                                 bg=self.page_bg)
+        else:
+            self.shape.set(0, 0, w, h, self.r)
         self.itemconfig(self._win, width=max(1, w - self.inset * 2))
 
 
@@ -1970,15 +2059,12 @@ class TimeField(tk.Canvas):
         super().__init__(parent, width=self.W, height=self.H, bg=page_bg,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.hh, self.mm, self.sel, self.buf = hh, mm, "h", ""
-        self.create_polygon(round_points(1, 1, self.W - 1, self.H - 1, 16),
-                            smooth=True, splinesteps=24, fill=CANVAS, outline=BORDER)
+        AAShape(self, 0, 0, self.W, self.H, 16, CANVAS, BORDER, bg=page_bg)
 
         self.hx = (10, 7, 62, self.H - 7)
         self.mx = (74, 7, 126, self.H - 7)
-        self.box_h = self.create_polygon(round_points(*self.hx, r=11), smooth=True,
-                                         splinesteps=18, fill=CANVAS, outline="")
-        self.box_m = self.create_polygon(round_points(*self.mx, r=11), smooth=True,
-                                         splinesteps=18, fill=CANVAS, outline="")
+        self.box_h = AAShape(self, *self.hx, 11, CANVAS, None, bg=CANVAS)
+        self.box_m = AAShape(self, *self.mx, 11, CANVAS, None, bg=CANVAS)
         self.t_h = self.create_text(36, self.H / 2, text="00", font=F(16, True), fill=TEXT)
         self.create_text(68, self.H / 2 - 1, text=":", font=F(14, True), fill=GREY)
         self.t_m = self.create_text(100, self.H / 2, text="00", font=F(16, True), fill=TEXT)
@@ -2003,8 +2089,8 @@ class TimeField(tk.Canvas):
         self.itemconfig(self.t_h, text="%02d" % self.hh)
         self.itemconfig(self.t_m, text="%02d" % self.mm)
         on_h = self.sel == "h"
-        self.itemconfig(self.box_h, fill=BLUE_SOFT if on_h else CANVAS)
-        self.itemconfig(self.box_m, fill=CANVAS if on_h else BLUE_SOFT)
+        self.box_h.config(fill=BLUE_SOFT if on_h else CANVAS)
+        self.box_m.config(fill=CANVAS if on_h else BLUE_SOFT)
         self.itemconfig(self.t_h, fill=BLUE if on_h else TEXT)
         self.itemconfig(self.t_m, fill=TEXT if on_h else BLUE)
 
@@ -2075,17 +2161,15 @@ class ToggleChip(tk.Canvas):
         super().__init__(parent, width=w, height=height, bg=page_bg,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.on, self.command = bool(on), command
-        self._shape = self.create_polygon(
-            round_points(1, 1, w - 1, height - 1, radius), smooth=True,
-            splinesteps=24, fill=CANVAS, outline=BORDER)
+        self.shape = AAShape(self, 0, 0, w, height, radius, CANVAS, BORDER, bg=page_bg)
         self._text = self.create_text(w / 2, height / 2 + 1, text=text,
                                       fill=SUB, font=f)
         self.bind("<Button-1>", lambda e: self.toggle())
         self._render()
 
     def _render(self):
-        self.itemconfig(self._shape, fill=BLUE_SOFT if self.on else CANVAS,
-                        outline=BLUE if self.on else BORDER)
+        self.shape.config(fill=BLUE_SOFT if self.on else CANVAS,
+                          outline=BLUE if self.on else BORDER)
         self.itemconfig(self._text, fill=BLUE if self.on else SUB)
 
     def toggle(self):
@@ -2110,11 +2194,8 @@ class DayField(tk.Canvas):
         super().__init__(parent, width=self.W, height=self.H, bg=page_bg,
                          highlightthickness=0, bd=0, cursor="hand2")
         self.value, self.buf = int(value), ""
-        self.create_polygon(round_points(1, 1, self.W - 1, self.H - 1, 16),
-                            smooth=True, splinesteps=24, fill=CANVAS, outline=BORDER)
-        self.box = self.create_polygon(round_points(10, 7, 92, self.H - 7, r=11),
-                                       smooth=True, splinesteps=18,
-                                       fill=BLUE_SOFT, outline="")
+        AAShape(self, 0, 0, self.W, self.H, 16, CANVAS, BORDER, bg=page_bg)
+        self.box = AAShape(self, 10, 7, 92, self.H - 7, 11, BLUE_SOFT, None, bg=CANVAS)
         self.t = self.create_text(51, self.H / 2, text=T("1일"), font=F(14, True),
                                   fill=BLUE)
         self.create_line(99, 6, 99, self.H - 6, fill=BORDER)
@@ -2192,6 +2273,7 @@ class CalendarPopup(tk.Toplevel):
         if y + self.winfo_reqheight() > self.winfo_screenheight():     # 아래 공간이 없으면 위로
             y = anchor.winfo_rooty() - self.winfo_reqheight() - 4
         self.geometry("+%d+%d" % (x, max(0, y)))
+        set_round_corners(self)
         self.bind("<Button-1>", self._outside)
         self.bind("<Escape>", lambda e: self.on_close())
         self.grab_set()
@@ -2235,8 +2317,9 @@ class CalendarPopup(tk.Toplevel):
         grid = tk.Frame(self.wrap, bg=CANVAS)
         grid.pack(padx=10)
         for c, nm in enumerate(WEEK_NAMES):
-            tk.Label(grid, text=nm, width=4, bg=CANVAS, font=F(9, True), pady=4,
-                     fg=BLUE if c == 5 else RED if c == 6 else SUB).grid(row=0, column=c)
+            grid.grid_columnconfigure(c, minsize=40)
+            tk.Label(grid, text=nm, bg=CANVAS, font=F(9, True), pady=4,
+                     fg=BLUE if c == 5 else RED if c == 6 else SUB).grid(row=0, column=c, sticky="ew")
         weeks = calendar.Calendar(0).monthdatescalendar(self.view.year, self.view.month)
         for r, week in enumerate(weeks, start=1):
             for c, d in enumerate(week):
@@ -2245,13 +2328,15 @@ class CalendarPopup(tk.Toplevel):
                 bg = BLUE if is_sel else CANVAS
                 fg = ("white" if is_sel else GREY if other or d < today
                       else BLUE if is_today else TEXT)
-                cell = tk.Label(grid, text=str(d.day), width=4, pady=5, bg=bg, fg=fg,
-                                font=F(10, is_sel or is_today), cursor="hand2")
+                cell = tk.Canvas(grid, width=40, height=32, bg=CANVAS, highlightthickness=0,
+                                 bd=0, cursor="hand2")
+                shape = AAShape(cell, 2, 1, 38, 31, 12, bg, None, bg=CANVAS)
+                cell.create_text(20, 17, text=str(d.day), fill=fg, font=F(10, is_sel or is_today))
                 cell.grid(row=r, column=c, pady=1)
                 cell.bind("<Button-1>", lambda e, dd=d: self.on_pick(dd))
                 if not is_sel:
-                    cell.bind("<Enter>", lambda e, w=cell: w.config(bg=BLUE_SOFT))
-                    cell.bind("<Leave>", lambda e, w=cell: w.config(bg=CANVAS))
+                    cell.bind("<Enter>", lambda e, sh=shape: sh.config(fill=BLUE_SOFT))
+                    cell.bind("<Leave>", lambda e, sh=shape: sh.config(fill=CANVAS))
 
         foot = tk.Frame(self.wrap, bg=CANVAS)
         foot.pack(fill="x", padx=10, pady=(6, 10))
@@ -2272,11 +2357,8 @@ class DateField(tk.Canvas):
                          highlightthickness=0, bd=0, cursor="hand2")
         self.date = datetime.now().date()
         self.seg = 2
-        self.create_polygon(round_points(1, 1, self.W - 1, self.H - 1, 16),
-                            smooth=True, splinesteps=24, fill=CANVAS, outline=BORDER)
-        self.box = self.create_polygon(round_points(120, 7, 152, self.H - 7, r=11),
-                                       smooth=True, splinesteps=18,
-                                       fill=BLUE_SOFT, outline="")
+        AAShape(self, 0, 0, self.W, self.H, 16, CANVAS, BORDER, bg=page_bg)
+        self.box = AAShape(self, 120, 7, 152, self.H - 7, 11, BLUE_SOFT, None, bg=CANVAS)
         mid = self.H / 2
         self.t = [self.create_text(38, mid, font=F(14, True), fill=BLUE),
                   self.create_text(92, mid, font=F(14, True), fill=BLUE),
@@ -2308,7 +2390,7 @@ class DateField(tk.Canvas):
         self.itemconfig(self.t[2], text="%02d" % d.day)
         self.itemconfig(self.t_wk, text="(%s)" % WEEK_NAMES[d.weekday()])
         x0, x1 = self.SEGS[self.seg]
-        self.coords(self.box, *round_points(x0, 7, x1, self.H - 7, r=11))
+        self.box.set(x0, 7, x1, self.H - 7, 11)
 
     def _seg_at(self, x):
         for i, (a, b) in enumerate(self.SEGS):
@@ -2398,21 +2480,21 @@ class ChoiceStrip(tk.Canvas):
 
     def _draw(self):
         self.delete("all")
+        pg, rad = self.cget("bg"), self.size // 2
         for i, v in enumerate(self.values):
             x0 = 2 + i * (self.size + self.gap)
             x1, y0, y1 = x0 + self.size, 2, 2 + self.size
-            on = (v == self.value)
+            if v == self.value:                      # 선택 표시 링(맨 아래)
+                AAShape(self, x0, y0, x1, y1, rad, pg, BLUE, bg=pg, bw=2)
             if self.kind == "color":
                 if v:
-                    self.create_oval(x0 + 5, y0 + 5, x1 - 5, y1 - 5, fill=v, outline=v)
+                    AAShape(self, x0 + 5, y0 + 5, x1 - 5, y1 - 5, rad - 5, v, None, bg=pg)
                 else:
-                    self.create_oval(x0 + 5, y0 + 5, x1 - 5, y1 - 5, outline=GREY, width=2)
+                    AAShape(self, x0 + 5, y0 + 5, x1 - 5, y1 - 5, rad - 5, pg, GREY, bg=pg, bw=2)
                     self.create_line(x0 + 10, y1 - 10, x1 - 10, y0 + 10, fill=GREY, width=2)
             else:
                 self.create_text((x0 + x1) / 2, (y0 + y1) / 2 + 1, text=v or "–",
                                  font=F(13), fill=TEXT if v else GREY)
-            if on:
-                self.create_oval(x0, y0, x1, y1, outline=BLUE, width=2)
 
     def _click(self, e):
         i = (e.x - 2) // (self.size + self.gap)
@@ -2440,9 +2522,7 @@ class Dropdown(tk.Canvas):
         self.on_change = on_change
         self.value = value or self.values[0]
         self.w, self.h, self.top = width, height, None
-        self._shape = self.create_polygon(
-            round_points(1, 1, width - 1, height - 1, 16), smooth=True,
-            splinesteps=24, fill=CANVAS, outline=BORDER)
+        self.shape = AAShape(self, 0, 0, width, height, 16, CANVAS, BORDER, bg=page_bg)
         self.t = self.create_text(15, height / 2, text=self.value, anchor="w",
                                   font=F(10), fill=TEXT)
         cx, cy = width - 20, height / 2 - 1
@@ -2450,8 +2530,8 @@ class Dropdown(tk.Canvas):
                                      fill=SUB, width=2, capstyle="round",
                                      joinstyle="round")
         self.bind("<Button-1>", lambda e: self._toggle())
-        self.bind("<Enter>", lambda e: self.itemconfig(self._shape, fill=SOFT))
-        self.bind("<Leave>", lambda e: self.itemconfig(self._shape, fill=CANVAS))
+        self.bind("<Enter>", lambda e: self.shape.config(fill=SOFT))
+        self.bind("<Leave>", lambda e: self.shape.config(fill=CANVAS))
 
     def get(self):
         return self.value
@@ -2483,6 +2563,7 @@ class Dropdown(tk.Canvas):
             row.bind("<Button-1>", lambda e, val=v: self._pick(val))
         t.update_idletasks()
         t.geometry("+%d+%d" % (self.winfo_rootx(), self.winfo_rooty() + self.h + 4))
+        set_round_corners(t)
         t.bind("<Button-1>", self._maybe_close)
         t.bind("<Escape>", lambda e: self._close())
         t.grab_set()
@@ -2533,8 +2614,7 @@ class SlimScrollbar(tk.Canvas):
         if h < 8 or self.hi - self.lo >= 0.999:
             return
         y0, y1 = self.lo * h + 2, max(self.hi * h - 2, self.lo * h + 24)
-        self.create_polygon(round_points(2, y0, 8, y1, 3), smooth=True, splinesteps=12,
-                            fill=GREY, outline=GREY)
+        AAShape(self, 2, int(y0), 8, int(y1), 3, GREY, None, bg=self.cget("bg"))
 
     def _press(self, e):
         h = max(1, self.winfo_height())
@@ -3590,7 +3670,7 @@ class App(tk.Tk):
             if e.get() == placeholder:
                 e.delete(0, "end")
             e.config(fg=TEXT)
-            box._shape and box.itemconfig(box._shape, outline=BLUE)
+            box.shape and box.shape.config(outline=BLUE)
             e.after(10, sync_ime)
 
         def focus_out(_):
@@ -3598,7 +3678,7 @@ class App(tk.Tk):
                 e.delete(0, "end")
                 e.insert(0, placeholder)
                 e.config(fg=GREY)
-            box._shape and box.itemconfig(box._shape, outline=BORDER)
+            box.shape and box.shape.config(outline=BORDER)
 
         e.bind("<FocusIn>", focus_in)
         e.bind("<FocusOut>", focus_out)
@@ -3783,7 +3863,7 @@ class App(tk.Tk):
         bar = tk.Frame(holder, bg=CANVAS)
         bar.pack(fill="x", padx=6, pady=(4 if first else 20, 8))
         dot = tk.Canvas(bar, width=12, height=12, bg=CANVAS, highlightthickness=0)
-        dot.create_oval(1, 1, 11, 11, fill=tone, outline=tone)
+        AAShape(dot, 0, 0, 12, 12, 6, tone, None, bg=CANVAS)
         dot.pack(side="left", pady=(2, 0))
         tk.Label(bar, text=title, bg=CANVAS, fg=TEXT, font=F(11, True),
                  padx=8).pack(side="left")
