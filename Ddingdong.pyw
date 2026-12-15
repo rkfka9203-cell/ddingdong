@@ -2,6 +2,10 @@
 """
 띵동 리마인더(Ddingdong) - 단일 파일 데스크톱 리마인더 + 메모장  (v2.9.0)
 
+v2.9.4 변경점
+  - 업데이트 확인을 시작할 때 하루 한 번에서, 켜 둔 채로도 6시간마다 다시 확인하도록 개선
+    (트레이에 며칠씩 켜 둔 앱도 새 버전을 알림: 헤더 '새 버전' 표시 + 트레이 풍선)
+
 v2.9.3 변경점
   - 버튼·입력창·탭·카드·달력 등 둥근 모서리를 안티앨리어싱으로 그려 계단처럼 끊겨 보이던 문제 개선
     (직선은 사각형, 모서리는 배경과 미리 섞은 작은 이미지 — 표준 라이브러리만 사용)
@@ -93,7 +97,8 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, filedialog
 
-APP_VERSION = "2.9.3"
+APP_VERSION = "2.9.4"
+UPDATE_RECHECK_MS = 6 * 3600 * 1000     # 켜 둔 채로 새 버전을 다시 확인하는 간격(6시간)
 # 자동 업데이트에 사용할 GitHub 저장소("소유자/저장소"). 비워 두면 업데이트 기능이 꺼진다.
 GITHUB_REPO = "rkfka9203-cell/ddingdong"
 # 후원(카카오페이 송금) — 링크와 QR 이미지
@@ -3273,6 +3278,8 @@ class App(tk.Tk):
         if (update_enabled() and self.data.get("auto_update", True)
                 and self.data.get("update_checked", "")[:10] != today):
             self.after(4000, self.check_update)
+        # 트레이에 며칠씩 켜 둬도 새 버전을 알 수 있게 주기적으로도 확인한다
+        self.after(UPDATE_RECHECK_MS, self._periodic_update_check)
 
     # ---------------------------------------------------------- tray / save
     def _on_unmap(self, e):
@@ -3291,6 +3298,15 @@ class App(tk.Tk):
         if self.tray:
             self.tray.drain()
             self.after(120, self._poll_tray)
+
+    def _periodic_update_check(self):
+        """실행 중에도 일정 간격마다 새 버전을 확인(이미 새 버전을 찾았으면 반복 알림 없음)."""
+        try:
+            if (update_enabled() and self.data.get("auto_update", True)
+                    and self.update_info is None):
+                self.check_update()
+        finally:
+            self.after(UPDATE_RECHECK_MS, self._periodic_update_check)
 
     def _start_hidden(self):
         if self.tray:
