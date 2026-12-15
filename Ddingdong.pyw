@@ -2,6 +2,10 @@
 """
 띵동 리마인더(Ddingdong) - 단일 파일 데스크톱 리마인더 + 메모장  (v2.9.0)
 
+v2.9.5 변경점
+  - 트레이에서 다시 열었을 때 설정 창이 메인 창 뒤로 가려지던 문제 수정
+    (복원 시 걸린 '항상 위'를 풀고, 설정 창은 열 때 맨 앞으로 가져옴)
+
 v2.9.4 변경점
   - 업데이트 확인을 시작할 때 하루 한 번에서, 켜 둔 채로도 6시간마다 다시 확인하도록 개선
     (트레이에 며칠씩 켜 둔 앱도 새 버전을 알림: 헤더 '새 버전' 표시 + 트레이 풍선)
@@ -97,7 +101,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, filedialog
 
-APP_VERSION = "2.9.4"
+APP_VERSION = "2.9.5"
 UPDATE_RECHECK_MS = 6 * 3600 * 1000     # 켜 둔 채로 새 버전을 다시 확인하는 간격(6시간)
 # 자동 업데이트에 사용할 GitHub 저장소("소유자/저장소"). 비워 두면 업데이트 기능이 꺼진다.
 GITHUB_REPO = "rkfka9203-cell/ddingdong"
@@ -3340,8 +3344,17 @@ class App(tk.Tk):
             force_front(self)
         except Exception:
             pass
+        self.after(400, lambda: self._release_topmost(self))    # '항상 위'는 앞으로 가져온 뒤 풀어 준다
         if self.tray:
             self.tray.hide()
+
+    @staticmethod
+    def _release_topmost(win):
+        """force_front 가 건 '항상 위'를 해제한다(안 풀면 설정 창이 메인 창 뒤로 가려진다)."""
+        try:
+            win.attributes("-topmost", False)
+        except Exception:
+            pass
 
     def _quit_from_tray(self):
         self.from_tray()
@@ -3508,8 +3521,8 @@ class App(tk.Tk):
             w.geometry("840x700+%d+%d" % (x, y))
         w.deiconify()
         set_dark_titlebar(w)
-        w.lift()
-        w.focus_force()
+        force_front(w)                                  # 메인 창 위로 확실히 가져온다
+        self.after(400, lambda: self._release_topmost(w))
 
     def close_settings(self):
         self.settings.withdraw()
