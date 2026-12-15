@@ -2,6 +2,10 @@
 """
 띵동 리마인더(Ddingdong) - 단일 파일 데스크톱 리마인더 + 메모장  (v2.9.0)
 
+v2.9.6 변경점
+  - 트레이에 오래 두면 알림이 멈추던 문제 대비: 1초 감시 루프(_tick)에서 오류가 나도 다음 틱을 항상
+    예약하고, 숨은 오류는 reminder_error.log 에 남김. 화면 스레드가 30초 넘게 멈추면 원인(호출 위치)도 기록.
+
 v2.9.5 변경점
   - 트레이에서 다시 열었을 때 설정 창이 메인 창 뒤로 가려지던 문제 수정
     (복원 시 걸린 '항상 위'를 풀고, 설정 창은 열 때 맨 앞으로 가져옴)
@@ -90,6 +94,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -101,7 +106,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, filedialog
 
-APP_VERSION = "2.9.5"
+APP_VERSION = "2.9.6"
 UPDATE_RECHECK_MS = 6 * 3600 * 1000     # 켜 둔 채로 새 버전을 다시 확인하는 간격(6시간)
 # 자동 업데이트에 사용할 GitHub 저장소("소유자/저장소"). 비워 두면 업데이트 기능이 꺼진다.
 GITHUB_REPO = "rkfka9203-cell/ddingdong"
@@ -4327,6 +4332,19 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------- loop
     def _tick(self):
+        """1초마다 실행. 어떤 오류가 나도 다음 틱은 반드시 예약해 감시가 끊기지 않게 한다."""
+        self._beat = time.time()
+        try:
+            self._tick_body()
+        except Exception:
+            log_error("tick")
+        finally:
+            try:
+                self.after(1000, self._tick)
+            except tk.TclError:          # 종료 중
+                pass
+
+    def _tick_body(self):
         now = datetime.now()
         self.lbl_clock.config(text=now.strftime("%H:%M:%S"))
         week = WEEK_NAMES[now.weekday()]
@@ -4383,7 +4401,6 @@ class App(tk.Tk):
                 self._refresh_items()          # (인사말도 함께 갱신)
             else:
                 self._update_hello()
-        self.after(1000, self._tick)
 
     # ---------------------------------------------------------- support / feedback
     def _build_support(self, parent):
@@ -4942,6 +4959,42 @@ class App(tk.Tk):
             self.destroy()
 
 
+def log_error(where=""):
+    """조용히 삼켜지던 예외를 reminder_error.log 에 덧붙여 남긴다(최대 200KB)."""
+    import traceback
+    try:
+        p = os.path.join(BASE, "reminder_error.log")
+        if os.path.exists(p) and os.path.getsize(p) > 200000:
+            os.remove(p)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n%s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), where,
+                                      traceback.format_exc()))
+    except Exception:
+        pass
+
+
+def start_watchdog(app):
+    """Tk 스레드가 30초 넘게 멈추면 모든 스레드의 호출 위치를 로그에 남긴다(원인 추적용)."""
+    import faulthandler
+
+    def run():
+        dumped = 0.0
+        while True:
+            time.sleep(10)
+            try:
+                beat = getattr(app, "_beat", None)
+                if beat and time.time() - beat > 30 and time.time() - dumped > 600:
+                    dumped = time.time()
+                    with open(os.path.join(BASE, "reminder_error.log"), "a", encoding="utf-8") as f:
+                        f.write("[%s] 화면 스레드가 %d초 멈춤\n" % (
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"), time.time() - beat))
+                        f.flush()
+                        faulthandler.dump_traceback(file=f, all_threads=True)
+            except Exception:
+                pass
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _fatal(exc_type, exc, tb):
     """.pyw 로 실행하면 오류가 보이지 않고 그냥 꺼진다.
     예외를 로그 파일로 남기고 메시지로 알려준다."""
@@ -4965,6 +5018,9 @@ def _fatal(exc_type, exc, tb):
 if __name__ == "__main__":
     sys.excepthook = _fatal
     try:
-        App().mainloop()
+        _app = App()
+        _app.report_callback_exception = lambda *a: log_error("callback")
+        start_watchdog(_app)
+        _app.mainloop()
     except Exception:
         _fatal(*sys.exc_info())
