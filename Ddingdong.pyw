@@ -2,6 +2,10 @@
 """
 띵동 리마인더(Ddingdong) - 단일 파일 데스크톱 리마인더 + 메모장  (v2.9.0)
 
+v2.9.7 변경점
+  - PC 시계가 뒤로 되돌려지면 Tk 타이머(after)가 그만큼 멈춰 알림이 울리지 않고 트레이 열기·종료도
+    먹통이 되던 문제 수정: 감시 스레드가 멈춘 타이머를 감지해 새로 시작하고, 거꾸로 간 시각도 보정
+
 v2.9.6 변경점
   - 트레이에 오래 두면 알림이 멈추던 문제 대비: 1초 감시 루프(_tick)에서 오류가 나도 다음 틱을 항상
     예약하고, 숨은 오류는 reminder_error.log 에 남김. 화면 스레드가 30초 넘게 멈추면 원인(호출 위치)도 기록.
@@ -106,7 +110,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, filedialog
 
-APP_VERSION = "2.9.6"
+APP_VERSION = "2.9.7"
 UPDATE_RECHECK_MS = 6 * 3600 * 1000     # 켜 둔 채로 새 버전을 다시 확인하는 간격(6시간)
 # 자동 업데이트에 사용할 GitHub 저장소("소유자/저장소"). 비워 두면 업데이트 기능이 꺼진다.
 GITHUB_REPO = "rkfka9203-cell/ddingdong"
@@ -3266,6 +3270,8 @@ class App(tk.Tk):
 
         # 최소화하면 작업표시줄 대신 알림 영역(트레이)으로 보낸다
         self.tray, self._in_tray, self._tray_tip_shown = None, False, False
+        self._gen = 0          # 타이머 체인 세대(시계가 거꾸로 가서 멈춘 타이머를 되살릴 때 올림)
+        self.bind("<<Revive>>", self._revive)
         if IS_WIN:
             try:
                 self.tray = TrayIcon(self, T("일정 리마인더 · 감시 중"),
@@ -3302,11 +3308,23 @@ class App(tk.Tk):
         except Exception:
             pass
 
-    def _poll_tray(self):
+    def _poll_tray(self, gen=None):
         """트레이 스레드가 남긴 명령(열기·종료·후원 등)을 Tk 스레드에서 처리한다."""
+        gen = self._gen if gen is None else gen
+        if gen != self._gen:
+            return
         if self.tray:
             self.tray.drain()
-            self.after(120, self._poll_tray)
+            self.after(120, lambda: self._poll_tray(gen))
+
+    def _revive(self, _e=None):
+        """PC 시계가 뒤로 되돌려지면 Tk 타이머(after)가 그만큼 멈춘다. 감시 스레드가 알려 오면
+        타이머 체인을 새 세대로 다시 시작한다(이전 체인은 세대가 달라 스스로 끝난다)."""
+        self._gen += 1
+        self._beat = time.monotonic()
+        if self.tray:
+            self._poll_tray()
+        self._tick()
 
     def _periodic_update_check(self):
         """실행 중에도 일정 간격마다 새 버전을 확인(이미 새 버전을 찾았으면 반복 알림 없음)."""
@@ -4331,16 +4349,19 @@ class App(tk.Tk):
         return should_fire(item, datetime.now().date(), self.holidays())
 
     # ---------------------------------------------------------- loop
-    def _tick(self):
+    def _tick(self, gen=None):
         """1초마다 실행. 어떤 오류가 나도 다음 틱은 반드시 예약해 감시가 끊기지 않게 한다."""
-        self._beat = time.time()
+        gen = self._gen if gen is None else gen
+        if gen != self._gen:
+            return
+        self._beat = time.monotonic()
         try:
             self._tick_body()
         except Exception:
             log_error("tick")
         finally:
             try:
-                self.after(1000, self._tick)
+                self.after(1000, lambda: self._tick(gen))
             except tk.TclError:          # 종료 중
                 pass
 
@@ -4353,6 +4374,8 @@ class App(tk.Tk):
         # 마지막 검사 이후 지나간 모든 분을 검사한다(절전 복귀·부하로 틱이 늦어도 놓치지 않음).
         # 알림 창이 떠 있어도 시각이 된 일정은 항상 대기열에 넣는다.
         cur_min = now.replace(second=0, microsecond=0)
+        if cur_min < self._last_min - timedelta(minutes=2):    # PC 시계가 뒤로 되돌려짐
+            self._last_min = cur_min - timedelta(minutes=1)
         start = self._last_min + timedelta(minutes=1)
         if start < cur_min - timedelta(minutes=CATCHUP_MIN):
             start = cur_min - timedelta(minutes=CATCHUP_MIN)
@@ -4974,20 +4997,34 @@ def log_error(where=""):
 
 
 def start_watchdog(app):
-    """Tk 스레드가 30초 넘게 멈추면 모든 스레드의 호출 위치를 로그에 남긴다(원인 추적용)."""
+    """화면 스레드를 지켜본다.
+    - 틱이 5초 넘게 멈추면(PC 시계가 뒤로 가면 Tk 타이머가 멈춘다) 타이머를 되살리라고 알린다.
+    - 30초 넘게 멈추면 모든 스레드의 호출 위치를 로그에 남긴다(원인 추적용)."""
     import faulthandler
 
+    def poke():
+        try:
+            app.event_generate("<<Revive>>", when="tail")
+        except Exception:
+            pass
+
     def run():
-        dumped = 0.0
+        dumped = poked = 0.0
         while True:
-            time.sleep(10)
+            time.sleep(2)
             try:
                 beat = getattr(app, "_beat", None)
-                if beat and time.time() - beat > 30 and time.time() - dumped > 600:
-                    dumped = time.time()
+                if not beat:
+                    continue
+                gap, mono = time.monotonic() - beat, time.monotonic()
+                if gap > 5 and mono - poked > 10:
+                    poked = mono
+                    threading.Thread(target=poke, daemon=True).start()   # 화면 스레드가 막혀도 이 감시는 계속
+                if gap > 30 and mono - dumped > 600:
+                    dumped = mono
                     with open(os.path.join(BASE, "reminder_error.log"), "a", encoding="utf-8") as f:
                         f.write("[%s] 화면 스레드가 %d초 멈춤\n" % (
-                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"), time.time() - beat))
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"), gap))
                         f.flush()
                         faulthandler.dump_traceback(file=f, all_threads=True)
             except Exception:
